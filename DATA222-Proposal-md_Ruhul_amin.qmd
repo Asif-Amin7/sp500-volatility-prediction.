@@ -1,0 +1,109 @@
+---
+title: "DATA222 Research Proposal"
+subtitle: "Predicting the Size of Next-Day Stock Market Movements"
+author: "Md Ruhul Amin"
+date: "2026-10-07"
+format:
+  pdf:
+    pdf-engine: xelatex
+    geometry: margin=1in
+    fontsize: 10pt
+    documentclass: article
+editor: source
+---
+
+# Research question and purpose
+
+Can current market uncertainty and recent price movements predict the size
+of the S&P 500's next trading day percentage change, and do CART or random
+forest predict more accurately than linear regression?
+
+I will study the size of stock market movements using daily data from 2017
+through 2025. The S&P 500 represents a broad group of large U.S. companies.
+The response will be the absolute percentage change from one observed close
+to the next. For example, a 2% increase and a 2% decrease both represent
+a movement size of 2%.
+
+The supporting questions are whether higher VIX readings are associated
+with larger subsequent movements, whether recent price behavior adds useful
+information beyond VIX, and whether tree models improve on regression and
+simple benchmarks. I expect higher VIX and recent volatility to be
+associated with larger movements, but I will not assume that more complex
+models produce better predictions.
+
+# Data and variables
+
+I will use the S&P 500 daily closing index series (`SP500`) and the daily
+closing VIX series (`VIXCLS`) from the Federal Reserve Bank of St. Louis's
+FRED service. The original providers are S&P Dow Jones Indices and Cboe.
+The S&P 500 series excludes dividends. VIX measures expected volatility
+over approximately 30 days; whether it helps predict a one-day movement
+will be evaluated empirically.
+
+Each modeling row will pair information available after one day's closing
+data are published with the next observed trading day's absolute return.
+The predictors will be VIX, the current absolute return, the sample standard
+deviation of the last 20 daily returns, and the five-day percentage return.
+
+# Data quality, cleaning, and exploration
+
+I will preserve the unedited raw downloads and document their sources and
+retrieval dates. I will check column types, date validity, missing-value
+markers, duplicate dates, sorting, numeric conversion, and nonpositive
+values. Exact duplicates can be removed, while conflicting observations
+will require investigation. Dates without an observed S&P 500 close will
+not enter the trading-day sequence. Missing prices will not be set to zero
+or carried forward.
+
+I will join the series by date and calculate trailing predictors using
+current and earlier observations only. I will document the expected
+exclusions caused by insufficient trailing history and the final unavailable
+next-day response. The code will save a tidy daily dataset, a complete tidy
+modeling dataset, a data dictionary, and an exclusion log.
+
+Exploration will use training data and include descriptive statistics,
+time-series plots, a response histogram and boxplot, predictor-response
+scatterplots, and correlations. Unusual but valid observations will be
+retained. I will write a summary describing the outcome distribution,
+missingness, prominent associations, and correlated predictors.
+
+# Modeling and evaluation
+
+I will use outcomes from 2017-2022 for training, 2023 for validation, and
+2024-2025 for final testing. Assigning rows by outcome date will prevent
+responses from crossing partition boundaries. I will fit VIX-only,
+recent-behavior-only, and full linear regressions; a CART regression tree;
+and a random forest regression model.
+
+Validation RMSE will determine the CART complexity parameter and leaf size,
+the forest's `mtry` and node size, and the selected forecasting method.
+I will disable CART's default random cross-validation. After these choices
+are fixed, I will refit using 2017-2023 outcomes and evaluate on 2024-2025.
+No settings will be selected using test results.
+
+RMSE will be the primary accuracy measure and MAE the secondary measure.
+Benchmarks will predict the development-period average movement or the
+current day's absolute return. Linear predictions below zero will be set
+to zero under a rule established before evaluation. I will interpret
+regression coefficients, CART splits, and exploratory forest importance,
+while recognizing that correlated predictors complicate interpretation.
+
+# Expected contribution and limitations
+
+The conclusion will explain which associations appear in the data, whether
+recent-price predictors improve on VIX alone, and how model performance
+compares with the benchmarks. Weak prediction is a valid result. This is
+an observational study of movement size, so it cannot establish causation,
+predict movement direction, or demonstrate investment profitability.
+Relationships may change across market periods, and rare shocks can have
+a large influence on prediction errors.
+
+# Sources
+
+1. S&P Dow Jones Indices LLC. *S&P 500 [SP500]*, via FRED.
+   <https://fred.stlouisfed.org/series/SP500>.
+2. Chicago Board Options Exchange. *CBOE Volatility Index: VIX [VIXCLS]*,
+   via FRED. <https://fred.stlouisfed.org/series/VIXCLS>.
+3. Cboe. *VIX FAQ*. <https://www.cboe.com/tradable_products/vix/faqs>.
+4. Hyndman, R. J., and Athanasopoulos, G. *Forecasting: Principles and
+   Practice*, third edition. <https://otexts.com/fpp3/toolbox.html>.

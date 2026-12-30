@@ -1,0 +1,1146 @@
+---
+title: "Predicting the Size of Next-Day Stock Market Movements"
+subtitle: "Data cleaning, exploration, regression, CART, and random forest"
+author: "Md Ruhul Amin"
+date: "2026-11-29"
+format:
+  pdf:
+    pdf-engine: xelatex
+    toc: true
+    number-sections: true
+    code-overflow: wrap
+    geometry: margin=1in
+    fontsize: 10pt
+    documentclass: article
+    include-in-header:
+      text: |
+        \usepackage{float}
+        \usepackage{booktabs,longtable,array}
+execute:
+  echo: true
+  message: false
+  warning: true
+  error: false
+  cache: false
+editor: source
+---
+
+```{r}
+#| label: setup
+#| include: false
+required_packages <- c("knitr", "rpart", "rpart.plot", "randomForest")
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+if (length(missing_packages) > 0) {
+  stop(paste(
+    "Install these R packages before rendering:",
+    paste(missing_packages, collapse = ", ")
+  ))
+}
+library(knitr)
+library(rpart)
+library(rpart.plot)
+library(randomForest)
+set.seed(222)
+options(width = 76, scipen = 5)
+knitr::opts_chunk$set(
+  fig.width = 6.2, fig.height = 4.1,
+  fig.align = "center", fig.pos = "H", out.width = "100%"
+)
+dir.create("data_clean", showWarnings = FALSE)
+dir.create("results", showWarnings = FALSE)
+fmt <- function(x, digits = 3) {
+  formatC(x, format = "f", digits = digits, big.mark = ",")
+}
+tab <- function(x, digits = 3, caption = NULL) {
+  knitr::kable(x, digits = digits, row.names = FALSE,
+               longtable = TRUE, booktabs = TRUE, caption = caption)
+}
+```
+
+# Research proposal
+
+## Purpose and research questions
+
+This project will investigate whether information available after a trading
+day's closing data have been published can help predict the size of the S&P
+500's movement on the next trading day. The S&P 500 is a broad U.S. stock
+market index. The project will use historical daily observations from 2017
+through 2025 and compare linear regression, CART, and random forest.
+
+The main research question is: **Can current market uncertainty and recent
+price movements predict the size of the next trading day's percentage change,
+and which modeling method predicts it most accurately?**
+
+The supporting questions are:
+
+1. Are higher VIX readings associated with larger next-day absolute returns?
+2. Does adding recent price behavior improve predictions over VIX alone?
+3. Do CART or random forest improve on linear regression and simple benchmarks?
+
+I expect higher VIX and higher recent volatility to be associated with larger
+subsequent movements. I will test whether the more flexible tree models
+improve predictions; their greater complexity does not guarantee improvement.
+
+## Study design
+
+This is an observational prediction study. One observation will represent a
+prediction made after one day's closing data are available, paired with the
+absolute percentage return on the following observed S&P 500 trading day.
+A 2% increase and a 2% decrease both have an absolute return of 2%.
+
+The predictors will be the current VIX, the current absolute return, the
+standard deviation of the last 20 daily returns, and the percentage return
+over the last five trading intervals. All predictors will use current or
+earlier information. The response will use the subsequent closing value.
+
+I will audit the raw files, document cleaning decisions, create tidy datasets,
+explore the training data, tune the tree models using a later validation
+period, and evaluate the models once on a final chronological test period.
+The primary comparison will use RMSE; MAE will provide a second perspective.
+The analysis will support conclusions about association and prediction within
+this sample, rather than causal effects or investment profitability.
+
+# Data sources and reproducibility
+
+The raw files are unedited CSV downloads from the Federal Reserve Bank of
+St. Louis's FRED service. The requested observation window is January 1,
+2017, through December 31, 2025. The included metadata records the download
+URLs, retrieval timestamps, and file hashes. This report uses the saved files
+so that later website changes do not silently alter the analysis.
+
+| File | Original provider | Measurement |
+|:--|:--|:--|
+| `SP500_raw.csv` | S&P Dow Jones Indices, via FRED | S&P 500 daily closing index value |
+| `VIXCLS_raw.csv` | Cboe, via FRED | VIX daily closing index value |
+
+FRED identifies the S&P 500 series as a price index, which excludes dividends.
+The return in this report therefore measures price change, rather than a
+dividend-inclusive investment return. VIX measures expected volatility over
+approximately 30 days, so its usefulness for a one-day outcome is a question
+to test. It does not directly state whether tomorrow's price will rise or fall.
+Sources: [FRED S&P 500](https://fred.stlouisfed.org/series/SP500),
+[FRED VIX](https://fred.stlouisfed.org/series/VIXCLS), and
+[Cboe VIX FAQ](https://www.cboe.com/tradable_products/vix/faqs).
+
+```{r}
+#| label: import-raw-files
+locate_raw <- function(filename) {
+  candidates <- c(file.path("data_raw", filename), filename)
+  available <- candidates[file.exists(candidates)]
+  if (length(available) == 0) {
+    stop(paste("Missing", filename,
+               "- extract the project ZIP before rendering."))
+  }
+  available[1]
+}
+sp_path <- locate_raw("SP500_raw.csv")
+vix_path <- locate_raw("VIXCLS_raw.csv")
+
+# Import all fields as text so that the original missing markers are visible.
+sp_raw <- read.csv(sp_path, colClasses = "character",
+                   na.strings = NULL, check.names = FALSE)
+vix_raw <- read.csv(vix_path, colClasses = "character",
+                    na.strings = NULL, check.names = FALSE)
+head(sp_raw)
+head(vix_raw)
+str(sp_raw)
+```
+
+```{r}
+#| label: snapshot-metadata
+metadata_candidates <- c("data_raw/source_metadata.csv", "source_metadata.csv")
+metadata_path <- metadata_candidates[file.exists(metadata_candidates)]
+if (length(metadata_path) > 0) {
+  source_metadata <- read.csv(metadata_path[1], stringsAsFactors = FALSE)
+  actual_md5 <- unname(tools::md5sum(c(sp_path, vix_path)))
+  expected_md5 <- source_metadata$md5[
+    match(c("SP500", "VIXCLS"), source_metadata$series_id)
+  ]
+  stopifnot(!anyNA(expected_md5), identical(actual_md5, expected_md5))
+  tab(source_metadata[, c("series_id", "retrieved_utc", "bytes")],
+      caption = "Raw snapshot provenance; MD5 checks passed")
+} else {
+  cat("Raw files are available; optional snapshot metadata was not found.\n")
+}
+```
+
+# Assessing whether the raw data are clean
+
+Clean data should have valid dates, understandable missing values, numeric
+measurements in a plausible range, and one observation per date. A file can
+be well organized while still containing missing measurements that need
+attention. I check these issues before calculating returns or fitting models.
+
+```{r}
+#| label: raw-quality-audit
+audit_series <- function(raw, series_id) {
+  stopifnot(ncol(raw) == 2, series_id %in% names(raw))
+  date_text <- trimws(raw[[1]])
+  value_text <- trimws(raw[[series_id]])
+  parsed_date <- as.Date(date_text, format = "%Y-%m-%d")
+  missing_marker <- value_text %in% c("", ".", "NA", "NaN", "N/A")
+  parsed_value <- suppressWarnings(as.numeric(value_text))
+  parse_failure <- !missing_marker & is.na(parsed_value)
+  invalid_date <- is.na(parsed_date)
+  valid <- !invalid_date
+  quality <- data.frame(
+    Series = series_id,
+    Rows = nrow(raw),
+    Missing_values = sum(missing_marker),
+    Numeric_parse_failures = sum(parse_failure),
+    Invalid_dates = sum(invalid_date),
+    Exact_duplicate_rows = sum(duplicated(raw)),
+    Repeated_dates = sum(duplicated(date_text)),
+    Nonpositive_values = sum(parsed_value <= 0, na.rm = TRUE),
+    Nonfinite_values = sum(!is.na(parsed_value) & !is.finite(parsed_value)),
+    Outside_requested_dates = sum(
+      parsed_date < as.Date("2017-01-01") |
+        parsed_date > as.Date("2025-12-31"), na.rm = TRUE
+    ),
+    Weekend_dates = sum(as.POSIXlt(parsed_date[valid])$wday %in% c(0, 6)),
+    Unsorted_dates = is.unsorted(parsed_date[valid])
+  )
+  parsed_value[missing_marker] <- NA_real_
+  list(quality = quality,
+       data = data.frame(date = parsed_date, value = parsed_value),
+       missing_rows = raw[missing_marker, , drop = FALSE])
+}
+sp_audit <- audit_series(sp_raw, "SP500")
+vix_audit <- audit_series(vix_raw, "VIXCLS")
+raw_audit <- rbind(sp_audit$quality, vix_audit$quality)
+write.csv(raw_audit, "results/raw_quality_audit.csv", row.names = FALSE)
+
+# A vertical table stays readable in the PDF.
+audit_display <- data.frame(
+  Check = names(raw_audit)[-1],
+  SP500 = as.character(unlist(raw_audit[1, -1])),
+  VIXCLS = as.character(unlist(raw_audit[2, -1]))
+)
+tab(audit_display, caption = "Data quality before cleaning")
+```
+
+The S&P 500 raw file contains **`r sum(is.na(sp_audit$data$value))` missing
+measurements**, and the VIX file contains
+**`r sum(is.na(vix_audit$data$value))`**. There are
+`r sum(raw_audit$Exact_duplicate_rows)` exact duplicate rows and
+`r sum(raw_audit$Numeric_parse_failures)` unexpected numeric conversion
+failures across the files. Dates and measurements were intentionally imported
+as text for inspection; they must be converted to appropriate types.
+
+```{r}
+#| label: inspect-missing-values
+tab(head(sp_audit$missing_rows, 8),
+    caption = "Examples of raw rows without an S&P 500 closing value")
+```
+
+The example dates include market holidays. A missing closing value is not a
+price of zero. I will exclude dates without an observed S&P 500 close from
+the trading-day sequence and will not carry prices forward. The procedure
+uses observed closes and does not independently certify every closure
+against an exchange calendar.
+
+# Cleaning and creating tidy data
+
+## Cleaning rules and date alignment
+
+I apply the following rules: preserve the original files; convert date and
+numeric fields; remove only exact duplicates; stop if conflicting values
+share a date; investigate invalid or nonpositive values instead of silently
+replacing them; and use observed S&P 500 dates as the prediction clock.
+
+```{r}
+#| label: clean-series
+bad_checks <- c("Numeric_parse_failures", "Invalid_dates",
+                "Nonpositive_values", "Nonfinite_values",
+                "Outside_requested_dates", "Weekend_dates")
+stopifnot(all(as.matrix(raw_audit[, bad_checks]) == 0))
+
+clean_series <- function(x, value_name) {
+  x <- unique(x)
+  if (anyDuplicated(x$date)) {
+    stop("Conflicting values share a date; inspect the source before continuing.")
+  }
+  x <- x[order(x$date), ]
+  names(x)[2] <- value_name
+  rownames(x) <- NULL
+  x
+}
+sp_clean <- clean_series(sp_audit$data, "sp500")
+vix_clean <- clean_series(vix_audit$data, "vix")
+calendar_join <- merge(sp_clean, vix_clean, by = "date", all = TRUE)
+
+alignment_audit <- data.frame(
+  Condition = c("Both closing values observed",
+                "S&P 500 missing, VIX observed",
+                "S&P 500 observed, VIX missing",
+                "Both measurements missing"),
+  Rows = c(
+    sum(complete.cases(calendar_join[, c("sp500", "vix")])),
+    sum(is.na(calendar_join$sp500) & !is.na(calendar_join$vix)),
+    sum(!is.na(calendar_join$sp500) & is.na(calendar_join$vix)),
+    sum(is.na(calendar_join$sp500) & is.na(calendar_join$vix))
+  )
+)
+tab(alignment_audit, caption = "Alignment of the two raw series")
+
+excluded_calendar <- calendar_join[is.na(calendar_join$sp500), ]
+excluded_calendar$reason <- "No observed S&P 500 close"
+write.csv(excluded_calendar, "results/excluded_calendar_rows.csv",
+          row.names = FALSE)
+
+# Keep the S&P 500 trading clock even if a predictor is missing.
+# This prevents a missing VIX value from changing which return is next.
+market_daily <- calendar_join[!is.na(calendar_join$sp500), ]
+market_daily <- market_daily[order(market_daily$date), ]
+rownames(market_daily) <- NULL
+stopifnot(!anyDuplicated(market_daily$date),
+          all(diff(market_daily$date) > 0), all(market_daily$sp500 > 0))
+write.csv(market_daily, "data_clean/market_daily_tidy.csv", row.names = FALSE)
+tab(head(market_daily, 8), caption = "Clean daily market data")
+```
+
+After excluding `r nrow(excluded_calendar)` dates without a closing S&P 500
+value, the clean daily dataset contains **`r nrow(market_daily)` observations**.
+Of these, `r sum(is.na(market_daily$vix))` have a missing VIX predictor.
+Some dates have VIX observations without an S&P 500 close; those dates do
+not become stock-market return observations.
+
+This daily dataset is tidy because each row represents one observed trading
+date, each column represents one variable, and each cell contains one value.
+It is saved as `data_clean/market_daily_tidy.csv`.
+
+## Defining the response and predictors
+
+Let $P_t$ be the S&P 500 closing value on observed trading day $t$.
+The signed daily percentage return and the response are
+
+$$
+r_t = 100\left(\frac{P_t}{P_{t-1}}-1\right),
+\qquad Y_t = |r_{t+1}|.
+$$
+
+The 20-day volatility is the sample standard deviation of returns from
+$t-19$ through $t$. The five-day return is
+$100(P_t/P_{t-5}-1)$. These windows look backward, and include the current
+day, because predictions are made after its data are available.
+
+```{r}
+#| label: create-model-variables
+lag_n <- function(x, n = 1L) {
+  if (length(x) <= n) return(rep(NA_real_, length(x)))
+  c(rep(NA_real_, n), head(x, -n))
+}
+rolling_sd <- function(x, width = 20L) {
+  result <- rep(NA_real_, length(x))
+  if (length(x) >= width) {
+    for (i in seq.int(width, length(x))) {
+      window <- x[seq.int(i - width + 1L, i)]
+      if (all(is.finite(window))) result[i] <- sd(window)
+    }
+  }
+  result
+}
+
+features <- market_daily
+names(features)[1] <- "prediction_date"
+features$return_pct <- 100 * (features$sp500 / lag_n(features$sp500) - 1)
+features$abs_return <- abs(features$return_pct)
+features$volatility_20 <- rolling_sd(features$return_pct, 20L)
+features$return_5 <- 100 * (features$sp500 / lag_n(features$sp500, 5L) - 1)
+features$outcome_date <- c(tail(features$prediction_date, -1), as.Date(NA))
+features$next_abs_return <- c(tail(features$abs_return, -1), NA_real_)
+
+predictors <- c("vix", "abs_return", "volatility_20", "return_5")
+required_numeric <- c(predictors, "next_abs_return")
+numeric_ok <- apply(features[, required_numeric], 1,
+                    function(x) all(is.finite(x)))
+keep <- numeric_ok & !is.na(features$outcome_date)
+features$exclusion_reason <- ifelse(
+  is.na(features$outcome_date), "No subsequent close within study window",
+  ifelse(!is.finite(features$volatility_20),
+         "Insufficient history for trailing predictors",
+         ifelse(!is.finite(features$vix), "VIX predictor missing", "Other"))
+)
+excluded_features <- features[!keep, ]
+model_data <- features[keep, c("prediction_date", "outcome_date", "sp500",
+                              "return_pct", predictors, "next_abs_return")]
+stopifnot(all(model_data$prediction_date < model_data$outcome_date),
+          !anyNA(model_data), !anyDuplicated(model_data$prediction_date))
+write.csv(excluded_features, "results/excluded_feature_rows.csv",
+          row.names = FALSE)
+```
+
+The first observations cannot have a full trailing history, and the last
+observation cannot have a next-day outcome inside the study window. These
+are expected boundary exclusions, rather than evidence of incorrect prices.
+No future data are used to fill these values.
+
+```{r}
+#| label: cleaning-log
+feature_exclusion_counts <- as.data.frame(
+  table(excluded_features$exclusion_reason), stringsAsFactors = FALSE
+)
+names(feature_exclusion_counts) <- c("Reason", "Rows")
+tab(feature_exclusion_counts, caption = "Exclusions after feature creation")
+cleaning_log <- data.frame(
+  Stage = c("Raw dated rows per file", "Dates without S&P 500 close",
+            "Clean observed trading dates", "Feature boundary/missing exclusions",
+            "Final complete modeling observations"),
+  Rows = c(nrow(sp_raw), nrow(excluded_calendar), nrow(market_daily),
+           nrow(excluded_features), nrow(model_data))
+)
+tab(cleaning_log, caption = "Cleaning and sample-size record")
+write.csv(cleaning_log, "results/cleaning_log.csv", row.names = FALSE)
+write.csv(alignment_audit, "results/date_alignment_audit.csv", row.names = FALSE)
+```
+
+# Chronological study partitions
+
+The partitions are assigned by **outcome date**, so that a response in 2023
+cannot accidentally enter the 2017-2022 training data. Exploratory modeling
+decisions use the training data. Validation determines model settings, and
+the final test period is used after those settings have been fixed.
+
+```{r}
+#| label: chronological-split
+model_data$partition <- ifelse(
+  model_data$outcome_date <= as.Date("2022-12-31"), "Training",
+  ifelse(model_data$outcome_date <= as.Date("2023-12-31"),
+         "Validation", "Test")
+)
+train <- subset(model_data, partition == "Training")
+validation <- subset(model_data, partition == "Validation")
+test <- subset(model_data, partition == "Test")
+development <- subset(model_data, partition != "Test")
+stopifnot(nrow(train) > 1000, nrow(validation) > 100, nrow(test) > 300,
+          max(train$outcome_date) < min(validation$outcome_date),
+          max(validation$outcome_date) < min(test$outcome_date))
+split_summary <- do.call(rbind, lapply(
+  list(Training = train, Validation = validation, Test = test),
+  function(x) data.frame(N = nrow(x), First_outcome = min(x$outcome_date),
+                         Last_outcome = max(x$outcome_date))
+))
+split_summary <- cbind(Partition = rownames(split_summary), split_summary)
+rownames(split_summary) <- NULL
+tab(split_summary, caption = "Partitions defined by outcome dates")
+
+write.csv(model_data, "data_clean/stock_modeling_tidy.csv", row.names = FALSE)
+write.csv(split_summary, "results/partition_summary.csv", row.names = FALSE)
+```
+
+The final tidy modeling dataset has **`r nrow(model_data)` rows**. Its response
+is numeric, so CART and random forest are fitted as regression models.
+The `partition` column is for evaluation; it is not a predictor. The current
+index value and signed daily return are retained for interpretation and
+checking, but the model formulas use only the four specified predictors.
+
+Randomly mixing dates could let later market conditions influence models
+evaluated on earlier observations. I instead use an ordered holdout design,
+following the principle that forecasting evaluation should respect time
+order. Source: Hyndman and Athanasopoulos,
+[Forecasting: Principles and Practice](https://otexts.com/fpp3/toolbox.html).
+
+# Exploratory data analysis
+
+## Numerical summary of the training data
+
+```{r}
+#| label: descriptive-summary
+summarize_numeric <- function(data, variables) {
+  do.call(rbind, lapply(variables, function(v) {
+    x <- data[[v]]
+    data.frame(Variable = v, N = length(x), Mean = mean(x),
+               Median = median(x), SD = sd(x), Min = min(x),
+               Q1 = unname(quantile(x, 0.25)),
+               Q3 = unname(quantile(x, 0.75)), Max = max(x))
+  }))
+}
+eda_summary <- summarize_numeric(train, c("next_abs_return", predictors))
+eda_display <- eda_summary[, names(eda_summary) != "N"]
+tab(eda_display, caption = paste("Training descriptive statistics; N =", nrow(train)))
+write.csv(eda_summary, "results/training_descriptive_summary.csv",
+          row.names = FALSE)
+```
+
+In the training data, the average next-day movement is
+**`r fmt(mean(train$next_abs_return))`%**, and the median is
+**`r fmt(median(train$next_abs_return))`%**. The largest movement is
+`r fmt(max(train$next_abs_return))`%. The mean is
+`r if (mean(train$next_abs_return) > median(train$next_abs_return)) "above" else "at or below"`
+the median, indicating
+`r if (mean(train$next_abs_return) > median(train$next_abs_return)) "a right-tailed distribution in which some large movements raise the average" else "that the mean is not being raised above the median by a right tail"`.
+The mean VIX is `r fmt(mean(train$vix), 2)`, with a range from
+`r fmt(min(train$vix), 2)` to `r fmt(max(train$vix), 2)` index points.
+
+## Changes over time
+
+```{r}
+#| label: fig-training-timeline
+#| fig-cap: "S&P 500 and VIX over the training period."
+#| fig-height: 5.5
+par(mfrow = c(2, 1), mar = c(3.5, 4, 2, 1))
+plot(train$prediction_date, train$sp500, type = "l", col = "#255F85",
+     xlab = "Prediction date", ylab = "S&P 500", main = "Stock market level")
+plot(train$prediction_date, train$vix, type = "l", col = "#A94B35",
+     xlab = "Prediction date", ylab = "VIX", main = "Expected market volatility")
+par(mfrow = c(1, 1))
+```
+
+The plots show how price levels and expected volatility change through the
+training period. Price levels are not themselves model predictors: the
+research question concerns percentage movement size, which remains
+interpretable as the market level changes.
+
+## Distribution and unusual observations
+
+```{r}
+#| label: fig-return-distribution
+#| fig-cap: "Distribution of next-day absolute returns in the training data."
+par(mfrow = c(1, 2), mar = c(4, 4, 2, 1))
+hist(train$next_abs_return, breaks = 40, col = "#86B7CA", border = "white",
+     main = "Absolute return distribution", xlab = "Next-day movement (%)")
+boxplot(train$next_abs_return, col = "#E9B780",
+        main = "Large-movement observations", ylab = "Next-day movement (%)")
+par(mfrow = c(1, 1))
+
+q <- quantile(train$next_abs_return, c(0.25, 0.75))
+upper_fence <- q[2] + 1.5 * diff(q)
+large_movement_n <- sum(train$next_abs_return > upper_fence)
+largest_training <- head(train[order(-train$next_abs_return),
+                               c("prediction_date", "outcome_date",
+                                 "vix", "next_abs_return")], 5)
+tab(largest_training, caption = "Five largest training-period response values")
+```
+
+The upper 1.5-IQR fence is `r fmt(upper_fence)`%, and
+`r large_movement_n` training observations exceed it. This rule flags unusual
+values for inspection; it does not prove that they are errors. The source
+values remain positive and correctly parsed, so I retain these observations.
+Removing them solely because they are large would remove an important part
+of the movement-size outcome this project is intended to study.
+
+## Relationships with the response
+
+```{r}
+#| label: fig-predictor-relationships
+#| fig-cap: "Training predictors and next-day movement size; red lines are descriptive smooths."
+#| fig-height: 6
+par(mfrow = c(2, 2), mar = c(4, 4, 2, 1))
+for (v in predictors) {
+  plot(train[[v]], train$next_abs_return, pch = 16, cex = 0.45,
+       col = adjustcolor("#255F85", alpha.f = 0.25),
+       xlab = v, ylab = "Next-day movement (%)", main = v)
+  lines(lowess(train[[v]], train$next_abs_return), col = "#B74336", lwd = 2)
+}
+par(mfrow = c(1, 1))
+
+correlation_matrix <- cor(train[, c("next_abs_return", predictors)])
+correlation_table <- data.frame(Variable = rownames(correlation_matrix),
+                                correlation_matrix, check.names = FALSE)
+tab(correlation_table, caption = "Training-period Pearson correlations")
+write.csv(correlation_table, "results/training_correlations.csv",
+          row.names = FALSE)
+response_cor <- correlation_matrix[predictors, "next_abs_return"]
+strongest_cor <- names(which.max(abs(response_cor)))
+```
+
+VIX has a training-period correlation of
+**`r fmt(response_cor["vix"])`** with the next-day absolute return.
+The predictor with the largest absolute correlation is
+**`r strongest_cor`**, with correlation
+`r fmt(response_cor[strongest_cor])`. These summarize associations, while
+later test results determine predictive usefulness. Correlation among VIX,
+current movement, and trailing volatility can make their individual
+regression coefficients and variable-importance rankings less stable.
+
+## Exploration summary
+
+The raw files are organized by date, but they are not immediately ready
+for modeling: measurements are missing on some dates, the imported types
+need conversion, and trailing predictors require additional history.
+Cleaning and feature creation leave `r nrow(model_data)` complete, tidy
+modeling observations.
+
+In the training period, the response has a mean of
+`r fmt(mean(train$next_abs_return))`% and a median of
+`r fmt(median(train$next_abs_return))`%, with occasional much larger
+movements. I retain the `r large_movement_n` observations above the
+boxplot's upper fence because being unusual does not establish an error.
+The largest absolute predictor-response correlation belongs to
+`r strongest_cor` (`r fmt(response_cor[strongest_cor])`). These findings
+motivate comparing a simple linear relationship with models that allow
+thresholds and interactions. They do not determine which method will
+forecast best; that requires the later validation and test comparisons.
+
+# Model fitting and validation
+
+## Evaluation rules and benchmarks
+
+For observed outcomes $y_i$ and predictions $\hat y_i$, I calculate
+
+$$
+\operatorname{RMSE}=\sqrt{\frac{1}{n}\sum_i(y_i-\hat y_i)^2},
+\qquad
+\operatorname{MAE}=\frac{1}{n}\sum_i|y_i-\hat y_i|.
+$$
+
+Both measures are expressed in percentage points of absolute return. RMSE
+penalizes large misses more strongly. I select settings using validation
+RMSE, with a simpler tree setting breaking an exact tie. MAE is secondary
+and may rank models differently.
+
+The two benchmarks predict either the average training absolute return
+every day or the current day's absolute return. All models are compared on
+the same observations. For linear models only, predictions below zero are
+set to zero because movement size cannot be negative. That rule is fixed
+before evaluation and is used consistently in validation and testing.
+
+```{r}
+#| label: evaluation-functions
+score <- function(observed, predicted) {
+  stopifnot(length(observed) == length(predicted),
+            all(is.finite(observed)), all(is.finite(predicted)))
+  c(RMSE = sqrt(mean((observed - predicted)^2)),
+    MAE = mean(abs(observed - predicted)))
+}
+score_models <- function(observed, predictions) {
+  do.call(rbind, lapply(names(predictions), function(name) {
+    s <- score(observed, predictions[[name]])
+    data.frame(Model = name, RMSE = unname(s["RMSE"]),
+               MAE = unname(s["MAE"]))
+  }))
+}
+predict_nonnegative <- function(model, newdata) {
+  pmax(0, as.numeric(predict(model, newdata = newdata)))
+}
+full_formula <- next_abs_return ~ vix + abs_return + volatility_20 + return_5
+```
+
+## Linear regression
+
+I fit three regression specifications. VIX-only is the initial model;
+recent-behavior-only assesses the price-derived predictors; and the full
+model combines both sources of information.
+
+```{r}
+#| label: linear-regressions
+lm_formulas <- list(
+  "VIX regression" = next_abs_return ~ vix,
+  "Recent-behavior regression" =
+    next_abs_return ~ abs_return + volatility_20 + return_5,
+  "Full regression" = full_formula
+)
+lm_training <- lapply(lm_formulas, function(f) lm(f, data = train))
+regression_fit <- data.frame(
+  Model = names(lm_training),
+  Training_AIC = vapply(lm_training, AIC, numeric(1)),
+  Training_adjusted_R2 = vapply(
+    lm_training, function(m) summary(m)$adj.r.squared, numeric(1)
+  )
+)
+tab(regression_fit, caption = "Training regression fit statistics")
+coef_table <- data.frame(
+  Term = names(coef(lm_training[["Full regression"]])),
+  Estimate = unname(coef(lm_training[["Full regression"]]))
+)
+tab(coef_table, digits = 5, caption = "Full regression coefficients")
+vix_slope_train <- unname(coef(lm_training[["Full regression"]])["vix"])
+```
+
+Holding the other included predictors fixed, a one-point higher VIX is
+associated with a `r fmt(abs(vix_slope_train), 4)` percentage-point
+`r if (vix_slope_train >= 0) "increase" else "decrease"` in the full model's
+unclipped fitted movement size. This coefficient is descriptive, rather
+than a causal effect. AIC compares these linear specifications fitted on
+the same response and rows; it is not used to compare them with the tree
+models. Final predictive judgments use held-out errors.
+
+```{r}
+#| label: fig-regression-diagnostics
+#| fig-cap: "Training diagnostics for the full linear regression."
+#| fig-height: 6
+par(mfrow = c(2, 2), mar = c(4, 4, 2, 1))
+lm_full_train <- lm_training[["Full regression"]]
+plot(fitted(lm_full_train), resid(lm_full_train), pch = 16, cex = 0.4,
+     col = "#255F85", xlab = "Fitted movement (%)", ylab = "Residual",
+     main = "Residuals and fitted values")
+abline(h = 0, lty = 2)
+qqnorm(resid(lm_full_train), pch = 16, cex = 0.4, main = "Residual Q-Q plot")
+qqline(resid(lm_full_train), col = "#B74336")
+plot(train$outcome_date, resid(lm_full_train), type = "l", col = "#255F85",
+     xlab = "Outcome date", ylab = "Residual", main = "Residuals over time")
+abline(h = 0, lty = 2)
+acf(resid(lm_full_train), main = "Residual autocorrelation")
+par(mfrow = c(1, 1))
+```
+
+These plots check curvature, unequal residual spread, extreme residuals,
+and dependence over time. Absolute returns are nonnegative and can be
+strongly skewed, so ordinary normal-error regression assumptions may be
+imperfect. I do not interpret ordinary independent-observation p-values as
+proof of a financial effect; prediction is assessed on later dates.
+
+## CART regression tree
+
+CART divides observations into groups and predicts each group's average
+response. I tune the complexity parameter (`cp`) and minimum leaf size
+(`minbucket`) on 2023 validation outcomes. I set `xval = 0` to disable the
+package's default random cross-validation, since this study uses dates in order.
+
+```{r}
+#| label: tune-cart
+cart_grid <- expand.grid(
+  cp = c(0.001, 0.005, 0.01, 0.02, 0.05),
+  minbucket = c(20L, 50L, 100L)
+)
+cart_tuning <- cart_grid
+cart_tuning$Validation_RMSE <- NA_real_
+cart_tuning$Leaves <- NA_integer_
+for (i in seq_len(nrow(cart_grid))) {
+  fit <- rpart(
+    full_formula, data = train, method = "anova",
+    control = rpart.control(
+      cp = cart_grid$cp[i], minbucket = cart_grid$minbucket[i],
+      minsplit = 2L * cart_grid$minbucket[i], maxdepth = 4L, xval = 0
+    )
+  )
+  pred <- as.numeric(predict(fit, newdata = validation))
+  cart_tuning$Validation_RMSE[i] <- score(
+    validation$next_abs_return, pred
+  )["RMSE"]
+  cart_tuning$Leaves[i] <- sum(fit$frame$var == "<leaf>")
+}
+cart_order <- order(cart_tuning$Validation_RMSE, cart_tuning$Leaves,
+                    -cart_tuning$cp, -cart_tuning$minbucket)
+best_cart <- cart_tuning[cart_order[1], ]
+tab(cart_tuning[cart_order, ], caption = "CART validation tuning results")
+write.csv(cart_tuning, "results/cart_validation_tuning.csv", row.names = FALSE)
+
+fit_cart <- function(data) {
+  rpart(full_formula, data = data, method = "anova", model = TRUE,
+        control = rpart.control(
+          cp = best_cart$cp, minbucket = best_cart$minbucket,
+          minsplit = 2L * best_cart$minbucket, maxdepth = 4L, xval = 0
+        ))
+}
+cart_training <- fit_cart(train)
+```
+
+The selected CART settings are cp = `r best_cart$cp` and
+minbucket = `r best_cart$minbucket`. The maximum depth was fixed at four
+before tuning to keep the tree readable.
+
+## Random forest regression
+
+Random forest combines many regression trees. I tune `mtry`, the number of
+predictors considered at a split, and `nodesize`, the minimum terminal-node
+size. Each candidate contains 500 trees. The selection criterion is the
+chronological validation RMSE, not the random-bootstrap out-of-bag error.
+
+```{r}
+#| label: tune-random-forest
+rf_grid <- expand.grid(mtry = 1:4, nodesize = c(10L, 30L, 60L))
+rf_tuning <- rf_grid
+rf_tuning$Validation_RMSE <- NA_real_
+for (i in seq_len(nrow(rf_grid))) {
+  set.seed(222)
+  fit <- randomForest(
+    full_formula, data = train, ntree = 500L,
+    mtry = rf_grid$mtry[i], nodesize = rf_grid$nodesize[i],
+    importance = FALSE
+  )
+  pred <- as.numeric(predict(fit, newdata = validation))
+  rf_tuning$Validation_RMSE[i] <- score(
+    validation$next_abs_return, pred
+  )["RMSE"]
+}
+rf_order <- order(rf_tuning$Validation_RMSE,
+                  -rf_tuning$nodesize, rf_tuning$mtry)
+best_rf <- rf_tuning[rf_order[1], ]
+tab(rf_tuning[rf_order, ], caption = "Random forest validation tuning results")
+write.csv(rf_tuning, "results/rf_validation_tuning.csv", row.names = FALSE)
+
+fit_rf <- function(data) {
+  set.seed(222)
+  randomForest(full_formula, data = data, ntree = 500L,
+               mtry = best_rf$mtry, nodesize = best_rf$nodesize,
+               importance = TRUE)
+}
+rf_training <- fit_rf(train)
+```
+
+The selected forest uses mtry = `r best_rf$mtry` and
+nodesize = `r best_rf$nodesize`. Out-of-bag observations come from random
+bootstrap samples and do not preserve a forecasting chronology; they are
+not a replacement for the final time-ordered test.
+
+## Validation comparison and fixed model selection
+
+```{r}
+#| label: validation-comparison
+validation_predictions <- list(
+  "Mean benchmark" = rep(mean(train$next_abs_return), nrow(validation)),
+  "Current-movement benchmark" = validation$abs_return
+)
+for (name in names(lm_training)) {
+  validation_predictions[[name]] <- predict_nonnegative(
+    lm_training[[name]], validation
+  )
+}
+validation_predictions[["CART"]] <- as.numeric(
+  predict(cart_training, newdata = validation)
+)
+validation_predictions[["Random forest"]] <- as.numeric(
+  predict(rf_training, newdata = validation)
+)
+validation_metrics <- score_models(validation$next_abs_return,
+                                    validation_predictions)
+validation_metrics <- validation_metrics[order(validation_metrics$RMSE), ]
+selected_method <- validation_metrics$Model[1]
+best_lm_name <- validation_metrics$Model[
+  validation_metrics$Model %in% names(lm_training)
+][1]
+tab(validation_metrics, caption = "2023 validation performance")
+write.csv(validation_metrics, "results/validation_metrics.csv", row.names = FALSE)
+```
+
+The method selected by validation RMSE is **`r selected_method`**.
+Its identity and all hyperparameters are fixed before test evaluation.
+If a benchmark wins, it remains the selected method. The best validation
+linear specification is `r best_lm_name`.
+
+# Final fitting and interpretation
+
+After settings are selected, I refit each specification using all development
+outcomes from 2017 through 2023. The same four predictors and tree settings
+are retained. This makes use of the validation period for fitting without
+using any 2024-2025 outcomes during model construction.
+
+```{r}
+#| label: refit-final-models
+lm_final <- lapply(lm_formulas, function(f) lm(f, data = development))
+cart_final <- fit_cart(development)
+rf_final <- fit_rf(development)
+```
+
+## The fitted CART tree
+
+```{r}
+#| label: fig-final-cart
+#| fig-cap: "Final CART model fitted on development data. Node values are predicted absolute returns in percent."
+#| fig-height: 6
+rpart.plot(cart_final, type = 2, extra = 0, fallen.leaves = TRUE,
+           box.palette = "Blues", digits = 3,
+           main = "CART: next-day movement size", tweak = 1.05,
+           split.cex = 0.8)
+```
+
+```{r}
+#| label: cart-leaf-interpretation
+leaf_rows <- which(cart_final$frame$var == "<leaf>")
+leaf_nodes <- as.integer(rownames(cart_final$frame)[leaf_rows])
+leaf_paths <- path.rpart(cart_final, nodes = leaf_nodes, print.it = FALSE)
+leaf_table <- data.frame(
+  Node = leaf_nodes,
+  Development_observations = cart_final$frame$n[leaf_rows],
+  Predicted_movement_pct = cart_final$frame$yval[leaf_rows]
+)
+tab(leaf_table, caption = "CART terminal-node predictions")
+high_leaf <- which.max(leaf_table$Predicted_movement_pct)
+high_leaf_rule <- paste(leaf_paths[[high_leaf]][-1], collapse = "; ")
+if (!nzchar(high_leaf_rule)) high_leaf_rule <- "all observations (no split)"
+```
+
+The highest predicted-movement leaf has the conditions:
+**`r high_leaf_rule`**. Its prediction is
+**`r fmt(leaf_table$Predicted_movement_pct[high_leaf])`%**, based on
+`r leaf_table$Development_observations[high_leaf]` development observations.
+These are empirical partitions, rather than universal market thresholds.
+
+## Random forest variable importance
+
+```{r}
+#| label: fig-rf-importance
+#| fig-cap: "Exploratory random forest permutation importance on development data."
+rf_importance <- importance(rf_final, type = 1, scale = FALSE)
+importance_table <- data.frame(
+  Variable = rownames(rf_importance),
+  Increase_in_OOB_MSE = as.numeric(rf_importance[, 1])
+)
+importance_table <- importance_table[
+  order(-importance_table$Increase_in_OOB_MSE), ]
+par(mar = c(5, 8, 2, 1))
+barplot(rev(importance_table$Increase_in_OOB_MSE),
+        names.arg = rev(importance_table$Variable), horiz = TRUE,
+        las = 1, col = "#427E98", xlab = "Increase in OOB MSE after permutation")
+par(mar = c(5.1, 4.1, 4.1, 2.1))
+tab(importance_table, digits = 5, caption = "Unscaled permutation importance")
+write.csv(importance_table, "results/rf_variable_importance.csv",
+          row.names = FALSE)
+```
+
+The top-ranked predictor is **`r importance_table$Variable[1]`**.
+The displayed values are unscaled increases in out-of-bag mean squared error;
+they are not percentages, p-values, or causal effects. The ranking is
+exploratory because it uses bootstrap-based out-of-bag observations and
+because correlated predictors can share information. Its purpose is to
+describe the fitted forest, while forecasting quality is assessed below.
+Source: [randomForest documentation](https://cran.r-project.org/package=randomForest).
+
+# Final evaluation on 2024-2025 outcomes
+
+## Prediction accuracy
+
+The following section is the first use of the final test outcomes for model
+evaluation. Models remain fixed while predictions are made one trading day
+at a time. Predictors for a later test day may use earlier observed test-day
+prices; this is available historical information at that forecast origin,
+not a multi-year forecast made in advance.
+
+```{r}
+#| label: test-evaluation
+test_predictions <- list(
+  "Mean benchmark" = rep(mean(development$next_abs_return), nrow(test)),
+  "Current-movement benchmark" = test$abs_return
+)
+for (name in names(lm_final)) {
+  test_predictions[[name]] <- predict_nonnegative(lm_final[[name]], test)
+}
+test_predictions[["CART"]] <- as.numeric(predict(cart_final, newdata = test))
+test_predictions[["Random forest"]] <- as.numeric(
+  predict(rf_final, newdata = test)
+)
+test_metrics <- score_models(test$next_abs_return, test_predictions)
+mean_benchmark_rmse <- test_metrics$RMSE[
+  test_metrics$Model == "Mean benchmark"
+]
+test_metrics$RMSE_improvement_vs_mean_pct <-
+  100 * (1 - test_metrics$RMSE / mean_benchmark_rmse)
+test_metrics <- test_metrics[order(test_metrics$RMSE), ]
+tab(test_metrics, caption = "Final test errors; positive improvement favors the model")
+write.csv(test_metrics, "results/test_metrics.csv", row.names = FALSE)
+
+prediction_output <- test[, c("prediction_date", "outcome_date",
+                              "next_abs_return")]
+for (name in names(test_predictions)) {
+  prediction_output[[make.names(name)]] <- test_predictions[[name]]
+}
+write.csv(prediction_output, "results/test_predictions.csv", row.names = FALSE)
+
+selected_test <- test_metrics[test_metrics$Model == selected_method, ]
+lowest_test_name <- test_metrics$Model[1]
+test_best_mae <- test_metrics$Model[which.min(test_metrics$MAE)]
+full_rmse <- test_metrics$RMSE[test_metrics$Model == "Full regression"]
+vix_rmse <- test_metrics$RMSE[test_metrics$Model == "VIX regression"]
+tree_rmse <- min(test_metrics$RMSE[
+  test_metrics$Model %in% c("CART", "Random forest")
+])
+linear_rmse <- min(test_metrics$RMSE[
+  test_metrics$Model %in% names(lm_formulas)
+])
+negative_prediction_counts <- data.frame(
+  Model = names(lm_final),
+  Negative_raw_test_predictions = vapply(lm_final, function(m) {
+    sum(predict(m, newdata = test) < 0)
+  }, integer(1))
+)
+write.csv(negative_prediction_counts,
+          "results/linear_prediction_boundary_check.csv", row.names = FALSE)
+```
+
+The validation-selected method, **`r selected_method`**, has final test RMSE
+**`r fmt(selected_test$RMSE)`** and MAE **`r fmt(selected_test$MAE)`** percentage
+points. Its RMSE improvement relative to the development-mean benchmark is
+`r fmt(selected_test$RMSE_improvement_vs_mean_pct, 2)`%.
+A negative improvement means that it performed worse than this benchmark.
+
+The lowest observed test RMSE belongs to **`r lowest_test_name`**, and the
+lowest test MAE belongs to **`r test_best_mae`**. These are retrospective
+descriptions of this test period. I do not change the validation-selected
+method or retune models in response to the test rankings. A small observed
+gap is not proof that one method is universally superior.
+
+## Graphical assessment
+
+```{r}
+#| label: fig-test-predictions
+#| fig-cap: "Test observations and predictions from the method selected on validation data."
+#| fig-height: 5.6
+selected_predictions <- test_predictions[[selected_method]]
+par(mfrow = c(2, 1), mar = c(4, 4, 2, 1))
+plot(test$outcome_date, test$next_abs_return, type = "l", col = "#7B8790",
+     xlab = "Outcome date", ylab = "Movement (%)", main = selected_method)
+lines(test$outcome_date, selected_predictions, col = "#B74336", lwd = 1.5)
+legend("topright", c("Observed", "Predicted"),
+       col = c("#7B8790", "#B74336"), lty = 1, bty = "n", cex = 0.8)
+plot(test$next_abs_return, selected_predictions, pch = 16, cex = 0.5,
+     col = adjustcolor("#255F85", 0.5),
+     xlab = "Observed next-day movement (%)", ylab = "Predicted movement (%)",
+     main = "Agreement between observations and predictions")
+abline(a = 0, b = 1, col = "#B74336", lty = 2)
+par(mfrow = c(1, 1))
+```
+
+Predictions near the diagonal have smaller errors. A model that predicts
+typical movement size may still miss the largest individual shocks. The
+timeline shows whether errors are concentrated in particular market periods.
+
+## Stability across the two test years
+
+```{r}
+#| label: yearly-test-performance
+test_year <- format(test$outcome_date, "%Y")
+yearly_metrics <- do.call(rbind, lapply(sort(unique(test_year)), function(y) {
+  index <- test_year == y
+  predictions_y <- lapply(test_predictions, function(p) p[index])
+  result <- score_models(test$next_abs_return[index], predictions_y)
+  cbind(Year = y, result)
+}))
+tab(yearly_metrics, caption = "Test errors by outcome year")
+write.csv(yearly_metrics, "results/test_metrics_by_year.csv", row.names = FALSE)
+period_outcome_summary <- do.call(rbind, lapply(
+  list(Training = train, Validation = validation, Test = test), function(x) {
+    data.frame(Mean_movement_pct = mean(x$next_abs_return),
+               Median_movement_pct = median(x$next_abs_return),
+               Mean_VIX = mean(x$vix))
+  }
+))
+period_outcome_summary <- cbind(
+  Period = rownames(period_outcome_summary), period_outcome_summary
+)
+rownames(period_outcome_summary) <- NULL
+tab(period_outcome_summary, caption = "Market conditions across study periods")
+```
+
+These comparisons show whether average conditions or predictive errors
+change across periods. Year-specific results describe robustness; they are
+not used to select a different model for each year.
+
+# Answers to the research questions
+
+**1. Are higher VIX readings associated with larger subsequent movements?**
+The training correlation is `r fmt(response_cor["vix"])`, and the full
+regression's training VIX coefficient is `r fmt(vix_slope_train, 4)`.
+`r if (response_cor["vix"] > 0 && vix_slope_train > 0) "Both summaries support a positive association in the training sample." else if (response_cor["vix"] < 0 && vix_slope_train < 0) "Both summaries indicate a negative association in the training sample." else "The marginal correlation and conditional regression coefficient do not tell an identical story, so the association depends on the other predictors included."`
+This result concerns movement size and does not predict its direction.
+
+**2. Does recent price behavior add useful information beyond VIX alone?**
+The full regression's test RMSE is `r fmt(full_rmse)`, compared with
+`r fmt(vix_rmse)` for VIX alone.
+`r if (full_rmse < vix_rmse) "Adding the recent-price predictors reduced observed test RMSE in this comparison." else if (full_rmse > vix_rmse) "Adding the recent-price predictors did not improve observed test RMSE in this comparison." else "The two specifications had the same observed test RMSE."`
+This is an empirical comparison over 2024-2025, not a guarantee that the
+additional predictors will help in a new market period.
+
+**3. Do tree models improve on regression and the benchmarks?**
+The lower of the two tree-model test RMSEs is `r fmt(tree_rmse)`, while the
+lowest linear-model test RMSE is `r fmt(linear_rmse)`.
+`r if (tree_rmse < linear_rmse) "A tree method achieved a lower test RMSE than the linear specifications." else "The tree methods did not achieve a lower test RMSE than the best linear specification."`
+The validation-selected method is `r selected_method`, with a test RMSE
+improvement of `r fmt(selected_test$RMSE_improvement_vs_mean_pct, 2)`% against
+the mean benchmark. The current-movement benchmark is also included in the
+comparison table, so added model complexity must compete with a simple
+forecast based on today's movement.
+
+# Limitations and conclusion
+
+This analysis uses one broad U.S. market index, a fixed historical window,
+and only four predictors. It does not include company-specific news,
+intraday information, trading costs, dividends, or individual-stock outcomes.
+The raw snapshot is the data available at retrieval, rather than a
+point-in-time archive of every historical publication. Predictions are
+assumed to be issued after both closing series are available.
+
+Large market shocks are relatively uncommon and can dominate RMSE. Financial
+observations can be dependent over time, predictors can be correlated, and
+market relationships can change. The single validation year may favor
+settings that do not work equally well in other periods. Expanding-window
+validation over several years would be a useful extension. The observed
+error differences are descriptive; this report does not claim a formal test
+of equal forecasting accuracy.
+
+The raw data required type conversion, handling of missing observations,
+date alignment, and documented boundary exclusions. The resulting tidy
+modeling dataset contains `r nrow(model_data)` complete observations. In the
+training data, the strongest absolute predictor-response correlation was
+for `r strongest_cor`. The method selected on validation data was
+`r selected_method`, and its final test RMSE was
+`r fmt(selected_test$RMSE)` percentage points.
+`r if (selected_test$RMSE_improvement_vs_mean_pct > 0) "It improved on the development-mean benchmark in the test period, providing evidence of some predictive information in the selected approach." else "It did not improve on the development-mean benchmark in the test period, showing the limits of the selected approach for these data."`
+The project demonstrates how data quality assessment, tidy data preparation,
+exploration, and fair chronological comparisons can support a conclusion
+even when a more complicated model does not predict better.
+
+# Saved outputs and variable dictionary
+
+```{r}
+#| label: dictionary-and-outputs
+dictionary <- data.frame(
+  Variable = names(model_data),
+  Definition = c(
+    "Date whose closing information supplies the predictors",
+    "Next observed S&P 500 date; defines the evaluation partition",
+    "S&P 500 closing index value on prediction date",
+    "Signed daily price return on prediction date, percent",
+    "VIX closing index level on prediction date",
+    "Absolute daily return on prediction date, percent",
+    "Sample SD of 20 trailing daily percentage returns",
+    "Price return over five trailing trading intervals, percent",
+    "Absolute price return on outcome date, percent; response",
+    "Training, Validation, or Test; never a predictor"
+  )
+)
+tab(dictionary, caption = "Tidy modeling dataset dictionary")
+write.csv(dictionary, "data_clean/data_dictionary.csv", row.names = FALSE)
+write.csv(regression_fit, "results/regression_training_fit.csv",
+          row.names = FALSE)
+write.csv(coef_table, "results/training_full_regression_coefficients.csv",
+          row.names = FALSE)
+write.csv(period_outcome_summary, "results/market_conditions_by_period.csv",
+          row.names = FALSE)
+saveRDS(list(linear = lm_final, CART = cart_final, random_forest = rf_final,
+             selected_method = selected_method,
+             selected_CART = best_cart, selected_RF = best_rf),
+        "results/fitted_models.rds")
+writeLines(capture.output(sessionInfo()), "results/sessionInfo.txt")
+```
+
+The `data_clean` folder contains the clean daily data, complete tidy modeling
+data, and variable dictionary. The `results` folder contains the quality
+audit, exclusions, cleaning log, descriptive summaries, tuning results,
+validation and test errors, test predictions, variable importance, fitted
+models, and software versions. These files are recreated by rendering this
+document, while the raw CSV files remain unchanged.
+
+# References
+
+1. S&P Dow Jones Indices LLC. *S&P 500 [SP500]*. Retrieved through FRED,
+   Federal Reserve Bank of St. Louis.
+   <https://fred.stlouisfed.org/series/SP500>.
+2. Chicago Board Options Exchange. *CBOE Volatility Index: VIX [VIXCLS]*.
+   Retrieved through FRED, Federal Reserve Bank of St. Louis.
+   <https://fred.stlouisfed.org/series/VIXCLS>.
+3. Cboe. *VIX Frequently Asked Questions*.
+   <https://www.cboe.com/tradable_products/vix/faqs>.
+4. Hyndman, R. J., and Athanasopoulos, G. *Forecasting: Principles and
+   Practice*, third edition. OTexts. Forecast accuracy and time-series
+   cross-validation. <https://otexts.com/fpp3/toolbox.html>.
+5. R Core Team and contributors. *rpart package documentation*.
+   <https://cran.r-project.org/package=rpart>.
+6. Liaw, A., and Wiener, M. *randomForest package documentation*.
+   <https://cran.r-project.org/package=randomForest>.
+
+# Software versions
+
+```{r}
+#| label: software-versions
+version_table <- data.frame(
+  Component = c("R", required_packages),
+  Version = c(as.character(getRversion()),
+              vapply(required_packages, function(p) {
+                as.character(packageVersion(p))
+              }, character(1)))
+)
+tab(version_table, caption = "Versions used for this rendering")
+```

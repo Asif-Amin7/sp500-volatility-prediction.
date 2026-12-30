@@ -1,0 +1,4 @@
+"Model","Training_AIC","Training_adjusted_R2"
+"VIX regression",3550.27967677425,0.355835034397627
+"Recent-behavior regression",3571.74745349216,0.347355898732074
+"Full regression",3500.25623742071,0.378367241172858

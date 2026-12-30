@@ -1,0 +1,5 @@
+"Condition","Rows"
+"Both closing values observed",2262
+"S&P 500 missing, VIX observed",27
+"S&P 500 observed, VIX missing",0
+"Both measurements missing",58

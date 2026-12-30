@@ -1,0 +1,6 @@
+"Stage","Rows"
+"Raw dated rows per file",2347
+"Dates without S&P 500 close",85
+"Clean observed trading dates",2262
+"Feature boundary/missing exclusions",21
+"Final complete modeling observations",2241

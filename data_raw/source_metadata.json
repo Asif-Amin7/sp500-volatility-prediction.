@@ -1,0 +1,22 @@
+[
+  {
+    "series_id": "SP500",
+    "filename": "SP500_raw.csv",
+    "source_page": "https://fred.stlouisfed.org/series/SP500",
+    "download_url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=SP500&cosd=2017-01-01&coed=2025-12-31",
+    "retrieved_utc": "2026-11-29T23:02:35.576637+00:00",
+    "sha256": "c953a834947844fadd96daaa6860e862fb16dc8b4952bf77c2456569e7c1bcd2",
+    "md5": "5f0a75001c7c1caa5cae064a9a9140f7",
+    "bytes": 44021
+  },
+  {
+    "series_id": "VIXCLS",
+    "filename": "VIXCLS_raw.csv",
+    "source_page": "https://fred.stlouisfed.org/series/VIXCLS",
+    "download_url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=VIXCLS&cosd=2017-01-01&coed=2025-12-31",
+    "retrieved_utc": "2026-11-29T23:02:36.280577+00:00",
+    "sha256": "7eba2946830e4afb3ed18756d61f4e56cf35f2065cd1e8863661d4b0f391f42f",
+    "md5": "13b2223426ce567b0bad1d4a140d9eb7",
+    "bytes": 39574
+  }
+]
